@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     # App
     APP_NAME: str = "mate-api"
     ENVIRONMENT: str = "development"
-    DEBUG: bool = True
+    DEBUG: bool = False  # True abre /docs: sólo para desarrollo
 
     # Database
     DATABASE_PATH: str = "./data/mate.db"
@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # Session
     SESSION_TTL_HOURS: int = 720  # 30 días * 24 horas
     SESSION_COOKIE_NAME: str = "mate_sid"
-    SESSION_COOKIE_SECURE: bool = False  # True in production behind Cloudflare
+    SESSION_COOKIE_SECURE: bool = True  # False sólo si probás por http sin ser localhost
 
     # Security
     RATE_LIMIT_REQUESTS: int = 30

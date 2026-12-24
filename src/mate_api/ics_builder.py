@@ -2,7 +2,8 @@
 Generador de iCalendar RFC 5545 (.ics) para Mate.
 Sin librerías pesadas - implementación pura estándar.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import List, Optional
 from uuid import uuid4
 
@@ -58,6 +59,7 @@ PRODID = "-//Mate Routine Agent//ES"
 VERSION = "2.0"
 CALSCALE = "GREGORIAN"
 METHOD = "PUBLISH"
+CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
 
 
 def build_ics(
@@ -90,11 +92,10 @@ def build_ics(
     for task in tasks:
         if task.due_time and not task.completed:
             try:
-                # Combinar fecha de hoy con hora de la tarea
-                today = now.date()
-                hour, minute = map(int, task.due_time.split(":"))
-                dt_start = datetime(today.year, today.month, today.day, hour, minute, tzinfo=timezone.utc)
-                dt_end = dt_start.replace(hour=min(hour + 1, 23), minute=minute)
+                # La tarea está en hora de Córdoba; sin fecha, es para hoy
+                fecha = task.due_date or now.astimezone(CORDOBA_TZ).strftime("%Y-%m-%d")
+                dt_start = datetime.strptime(f"{fecha} {task.due_time}", "%Y-%m-%d %H:%M").replace(tzinfo=CORDOBA_TZ)
+                dt_end = dt_start + timedelta(hours=1)
 
                 uid = f"task-{session_id}-{task.id}@mate"
                 summary = _escape_text(f"📋 {task.title}")
@@ -106,7 +107,7 @@ def build_ics(
                     f"DTSTART:{_format_dt(dt_start)}",
                     f"DTEND:{_format_dt(dt_end)}",
                     f"SUMMARY:{summary}",
-                    "STATUS:NEEDS-ACTION",
+                    "STATUS:CONFIRMED",
                     "BEGIN:VALARM",
                     "ACTION:DISPLAY",
                     "DESCRIPTION:Recordatorio de tarea",

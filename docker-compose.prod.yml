@@ -19,6 +19,11 @@ services:
     volumes:
       - ./data:/data
     environment:
+      # Compose la toma del .env de esta carpeta. No se carga el .env entero:
+      # traería otro DATABASE_PATH y la app abriría una base distinta.
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - DEBUG=false
+      - SESSION_COOKIE_SECURE=true
       - REDIS_URL=
       - DAILY_TOKEN_BUDGET=50000
     logging:

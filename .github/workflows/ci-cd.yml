@@ -11,17 +11,6 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container:
-      image: python:3.12-slim
-      volumes:
-        - ./src/mate_api:/app/src/mate_api:cached
-        - ./requirements.txt:/requirements.txt:cached
-        - ./pyproject.toml:/pyproject.toml:cached
-    env:
-      PYTHONPATH: /app/src
-      REDIS_URL: ""
-      DAILY_TOKEN_BUDGET: "50000"
-      SECRET_KEY: "test-secret-key-not-real"
 
     steps:
       - name: Checkout code
@@ -38,16 +27,13 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest -x -q
+          PYTHONPATH=src pytest -q
 
   codeql:
     runs-on: ubuntu-latest
-    permission:
+    permissions:
       contents: read
-      security-policy: read
-    defaults:
-      run:
-        shell: bash
+      security-events: write
 
     steps:
       - name: Checkout code
@@ -67,22 +53,18 @@ jobs:
 
   trivy:
     runs-on: ubuntu-latest
-    container:
-      image: aquasec/trivy:0.26.0
-      volumes:
-        - ./:/app:ro
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Run Trivy filesystem scan
-        trivy:
-          ignore-unfixed: true
-          scanners: ['vuln', 'secret', 'config']
-          severity: 'CRITICAL,HIGH'
-          output: 'template'
-          template: 'json' > trivy-results.json
+        run: |
+          docker run --rm -v "$PWD:/app" aquasec/trivy:0.57.1 fs \
+            --scanners vuln,secret,misconfig --severity CRITICAL,HIGH --ignore-unfixed \
+            --format json --output /app/trivy-results.json /app
 
       - name: Upload Trivy scan results
         uses: actions/upload-artifact@v4

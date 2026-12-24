@@ -23,6 +23,7 @@ from .database import (
     create_memory,
     list_memories,
     get_upcoming_memory_events,
+    parse_utc,
 )
 from .models import (
     TaskRead,
@@ -84,15 +85,10 @@ def _normalize_title(title: str) -> str:
 async def tool_crear_tarea(session_id: str, args: dict) -> ToolResult:
     """1. Crear una tarea con título, hora opcional (HH:MM), fecha opcional (YYYY-MM-DD) y categoría opcional.
     Si ya existe una tarea con mismo título normalizado en la misma fecha, devuelve la existente.
-    La hora se interpreta en zona horaria America/Argentina/Cordoba y se guarda en UTC.
-    La respuesta incluye la hora original local para mostrar al usuario.
+    La hora se interpreta y se guarda en hora de Córdoba.
     Si el texto original menciona "tarde" o "noche" y la hora es < 12, suma 12 horas (formato 24h)."""
     try:
         validated = CrearTareaArgs(**args)
-
-        # Guardar hora local original para la respuesta
-        original_due_time = validated.hora_sugerida
-        original_due_date = validated.fecha_sugerida
 
         # Inferir tarde/noche desde texto_original y ajustar hora si corresponde
         if validated.hora_sugerida and validated.texto_original:
@@ -138,29 +134,12 @@ async def tool_crear_tarea(session_id: str, args: dict) -> ToolResult:
                             created_at_utc=row["created_at_utc"],
                         ).model_dump())
 
-        # Convertir hora local Córdoba a UTC si hay hora y fecha
+        # Las tareas se guardan en hora de Córdoba, igual que las leen el calendario y los avisos.
+        # Si sólo hay hora, es para hoy.
         due_time = validated.hora_sugerida
         due_date = validated.fecha_sugerida
-        has_time = False
-        if due_time and due_date:
-            # Construir datetime en zona horaria Córdoba y convertir a UTC
-            hour, minute = map(int, due_time.split(":"))
-            year, month, day = map(int, due_date.split("-"))
-            dt_cordoba = datetime(year, month, day, hour, minute, tzinfo=CORDOBA_TZ)
-            dt_utc = dt_cordoba.astimezone(timezone.utc)
-            due_time = dt_utc.strftime("%H:%M")
-            due_date = dt_utc.strftime("%Y-%m-%d")
-            has_time = True
-        elif due_time and not due_date:
-            # Si solo hay hora, usar fecha de hoy en Córdoba
-            now_cordoba = datetime.now(CORDOBA_TZ)
-            today_iso = now_cordoba.strftime("%Y-%m-%d")
-            hour, minute = map(int, due_time.split(":"))
-            dt_cordoba = datetime(now_cordoba.year, now_cordoba.month, now_cordoba.day, hour, minute, tzinfo=CORDOBA_TZ)
-            dt_utc = dt_cordoba.astimezone(timezone.utc)
-            due_time = dt_utc.strftime("%H:%M")
-            due_date = dt_utc.strftime("%Y-%m-%d")
-            has_time = True
+        if due_time and not due_date:
+            due_date = datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
 
         task = await create_task(
             session_id,
@@ -169,14 +148,7 @@ async def tool_crear_tarea(session_id: str, args: dict) -> ToolResult:
             due_date,
             validated.categoria.value if validated.categoria else None,
         )
-        # Sobrescribir has_time y due_time/due_date con hora local original para respuesta
-        task_dict = task.model_dump()
-        task_dict["has_time"] = has_time
-        if original_due_time:
-            task_dict["due_time"] = original_due_time
-        if original_due_date:
-            task_dict["due_date"] = original_due_date
-        return ToolResult(success=True, data=task_dict)
+        return ToolResult(success=True, data=task.model_dump())
     except Exception as e:
         return ToolResult(success=False, error=str(e))
 
@@ -256,8 +228,7 @@ async def tool_buscar_hueco(session_id: str, args: dict) -> ToolResult:
     se hacen en America/Argentina/Cordoba, guardando en UTC y devuelve ISO con offset."""
     try:
         validated = BuscarHuecoArgs(**args)
-        # Usar today_iso si viene de listar_hoy, sino calcular en Córdoba
-        today_iso = args.get("today_iso") or datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
+        today_iso = validated.fecha_iso or datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
         slots = await find_free_slots(session_id, validated.duracion_minutos, today_iso)
         result = BuscarHuecoResult(slots=slots)
         return ToolResult(success=True, data=result.model_dump())
@@ -265,17 +236,25 @@ async def tool_buscar_hueco(session_id: str, args: dict) -> ToolResult:
         return ToolResult(success=False, error=str(e))
 
 
+def _a_utc_iso(valor: str) -> str:
+    """Normaliza a UTC para que la base compare siempre el mismo formato."""
+    dt = datetime.fromisoformat(valor.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=CORDOBA_TZ)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
 async def tool_reservar_bloque(session_id: str, args: dict) -> ToolResult:
     """6. Agenda un bloque en el calendario verificando que no se solape.
-    inicio_iso y fin_iso deben ser ISO 8601 UTC (ej: 2026-11-23T11:00:00+00:00)."""
+    inicio_iso y fin_iso son ISO 8601 con offset; sin offset se toman como hora de Córdoba."""
     try:
         validated = ReservarBloqueArgs(**args)
         cat = Category(validated.categoria)
         block = await create_calendar_block(
             session_id,
             validated.titulo,
-            validated.inicio_iso,
-            validated.fin_iso,
+            _a_utc_iso(validated.inicio_iso),
+            _a_utc_iso(validated.fin_iso),
             cat,
             has_time=True,
         )
@@ -327,7 +306,7 @@ async def tool_crear_recordatorio(session_id: str, args: dict) -> ToolResult:
             )
             rows = await rows.fetchall()
             for row in rows:
-                block_date = row["start_utc"][:10]  # YYYY-MM-DD
+                block_date = parse_utc(row["start_utc"]).astimezone(CORDOBA_TZ).strftime("%Y-%m-%d")
                 if block_date == validated.fecha_iso and _normalize_title(row["title"]) == norm_title:
                     # Ya existe, devolver el existente
                     from .models import CalendarBlockRead, Category as CategoryModel
@@ -449,7 +428,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "reservar_bloque",
-            "description": "Agenda un bloque en el calendario con título, inicio/fin ISO 8601 UTC y categoría (estudio|trabajo|deporte|social|personal|recordatorio). Verifica no solapamiento.",
+            "description": "Agenda un bloque en el calendario con título, inicio/fin ISO 8601 con offset (ej: 2026-11-23T08:00:00-03:00, hora de Córdoba) y categoría (estudio|trabajo|deporte|social|personal|recordatorio). Verifica no solapamiento.",
             "parameters": ReservarBloqueArgs.model_json_schema(),
         },
     },

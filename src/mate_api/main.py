@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request, Response, Cookie, HTTPException, Depends, status
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, FileResponse
@@ -274,47 +275,25 @@ async def build_calendar_events(session_id: str) -> list[dict]:
     tareas, bloques, recordatorios y eventos especiales de memories.
     Deduplica memories contra tasks/reminders existentes mismo día (título normalizado)."""
     from datetime import datetime, timedelta, timezone
-    from zoneinfo import ZoneInfo
 
     CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(days=30)
-    now_iso = now_utc.isoformat(timespec="seconds")
-    cutoff_iso = cutoff_utc.isoformat(timespec="seconds")
 
     events = []
 
-    # Tareas con due_date
-    from .database import get_connection
-    async with get_connection() as conn:
-        rows = await conn.execute(
-            """
-            SELECT id, title, due_date, due_time, category, completed
-            FROM tasks
-            WHERE session_id = ? AND due_date IS NOT NULL
-            """,
-            (session_id,),
-        )
-        rows = await rows.fetchall()
-        for row in rows:
-            if row["due_date"]:
-                # Combine date + time if available
-                time_str = row["due_time"] or "00:00"
-                dt_str = f"{row['due_date']}T{time_str}:00-03:00"
-                try:
-                    dt = datetime.fromisoformat(dt_str)
-                    if now_utc <= dt <= cutoff_utc:
-                        events.append({
-                            "date": row["due_date"],
-                            "title": row["title"],
-                            "time": time_str,
-                            "category": row["category"] or "personal",
-                            "type": "task",
-                            "id": row["id"],
-                            "completed": bool(row["completed"]),
-                        })
-                except Exception:
-                    pass
+    # Tareas con fecha: las de hoy siguen a la vista aunque haya pasado la hora
+    from .database import list_upcoming_tasks
+    for task in await list_upcoming_tasks(session_id, days_ahead=30):
+        events.append({
+            "date": task.due_date,
+            "title": task.title,
+            "time": task.due_time or "",
+            "category": task.category.value if task.category else "personal",
+            "type": "task",
+            "id": task.id,
+            "completed": task.completed,
+        })
 
     # Bloques de calendario (excluyendo recordatorios, que van en su propia sección)
     from .database import list_upcoming_blocks
@@ -363,7 +342,7 @@ async def build_calendar_events(session_id: str) -> list[dict]:
         if mem.event_date:
             try:
                 event_dt = datetime.strptime(mem.event_date, "%Y-%m-%d")
-                if now_utc.date() <= event_dt.date() <= cutoff_utc.date():
+                if now_utc.astimezone(CORDOBA_TZ).date() <= event_dt.date() <= cutoff_utc.date():
                     norm_title = _normalize_title(mem.fact_value)
                     # Solo agregar si no existe ya un task/reminder con título similar ese día
                     if mem.event_date not in existing_titles_by_date or norm_title not in existing_titles_by_date[mem.event_date]:
@@ -568,6 +547,8 @@ async def get_session_state(
         "blocks": [b.model_dump() for b in state["blocks"]],
         "memories": [m.model_dump() for m in state["memories"]],
         "tone": state["tone"].value,
+        "tone_mode": session_tone_mode.value,
+        "profile_skipped": bool(db_session and db_session.profile_skipped),
         "quota_remaining": quota_remaining,
         "ics_url": state["ics_url"],
         "greeting": greeting,
@@ -868,7 +849,7 @@ async def trigger_proactive(
 
     event_desc = ""
     if next_event["type"] == "block":
-        dt = datetime.fromisoformat(next_event["time"].replace("Z", "+00:00"))
+        dt = next_event["time"].astimezone(ZoneInfo("America/Argentina/Cordoba"))
         event_desc = f"Próximo evento: {next_event['title']} a las {dt.strftime('%H:%M')} hs"
     else:
         event_desc = f"Próximo recordatorio: {next_event['title']} ({next_event['date']})"
@@ -959,8 +940,10 @@ async def get_calendar(ics_token: str):
     if not session:
         raise HTTPException(status_code=404, detail="Token de calendario inválido o expirado")
 
-    tasks = await list_tasks_today(session.session_id)
-    blocks = await list_blocks_today(session.session_id)
+    # Lo que viene, no sólo lo de hoy: es una suscripción
+    from .database import list_upcoming_tasks, list_upcoming_blocks
+    tasks = await list_upcoming_tasks(session.session_id, days_ahead=365)
+    blocks = await list_upcoming_blocks(session.session_id, limit=200)
 
     ics_content = build_ics(tasks, blocks, session.session_id)
 

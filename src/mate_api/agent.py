@@ -1,6 +1,7 @@
 """
 Agente Mate con Tool Calling (Gemini Native API) + Fallback Determinístico.
 - Límite estricto: MAX_TOOL_CALLS_PER_TURN = 6
+CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
 - Modo degradado si no hay API Key, falla la red o se agota presupuesto de tokens.
 - Anti-Prompt Injection: <user_data> tags + instrucción de sistema explícita.
 - Tonos: "amable" (cálido) vs "firme" (directo) con guardrail ético.
@@ -12,6 +13,7 @@ import httpx
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -86,6 +88,7 @@ def to_gemini_schema(schema: dict) -> dict:
 # ──────────────────────────────────────────────────────────────────────
 
 MAX_TOOL_CALLS_PER_TURN = 6
+CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
 
 import re
 
@@ -109,6 +112,14 @@ def strip_tone(text: str) -> tuple[str, str | None]:
 # ──────────────────────────────────────────────────────────────────────
 # Cliente LLM (Gemini Native API)
 # ──────────────────────────────────────────────────────────────────────
+
+def _describir_bloque(titulo: str, inicio) -> str:
+    """'Título a las HH:MM', en hora de Córdoba. inicio puede ser datetime o texto ISO en UTC."""
+    if not inicio:
+        return titulo
+    dt = inicio if isinstance(inicio, datetime) else datetime.fromisoformat(inicio.replace("Z", "+00:00"))
+    return f"{titulo} a las {dt.astimezone(CORDOBA_TZ).strftime('%H:%M')}"
+
 
 @dataclass
 class LLMResponse:
@@ -417,13 +428,7 @@ class RuleBasedFallbackAgent:
                         done_items.append(f"hábito '{name}' ({veces} veces/sem a las {hora})")
                     elif t.name == "reservar_bloque":
                         title = t.result.get("title", "bloque")
-                        start = t.result.get("start_utc", "")
-                        if start:
-                            from datetime import datetime
-                            dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
-                            done_items.append(f"bloque '{title}' a las {dt.strftime('%H:%M')}")
-                        else:
-                            done_items.append(f"bloque '{title}'")
+                        done_items.append("bloque " + _describir_bloque(f"'{title}'", t.result.get("start_utc")))
             if done_items:
                 reply = "Listo, anoté: " + ", ".join(done_items) + "."
                 if self.tone == Tone.AMABLE:
@@ -629,6 +634,7 @@ class MateAgent:
 
     async def _process_with_llm(self, user_message: str, history: List[Dict[str, str]]) -> ChatResponse:
         messages = await self._build_messages(user_message, history)
+        inicio_turno = len(messages)
         tools_executed = []
         avatar_state = AvatarState.HABLANDO
 
@@ -669,12 +675,20 @@ class MateAgent:
                 function_responses = []
                 for tc in resp.tool_calls:
                     if self.tool_calls_this_turn >= MAX_TOOL_CALLS_PER_TURN:
-                        logger.warning("Límite de 4 tool calls alcanzado")
+                        logger.warning(f"Límite de {MAX_TOOL_CALLS_PER_TURN} tool calls alcanzado")
                         break
 
                     tool_fn = TOOL_MAP.get(tc.name)
                     if not tool_fn:
+                        # Cuenta para el límite y se le avisa al modelo: si no, puede pedirla para siempre
                         logger.warning(f"Herramienta desconocida: {tc.name}")
+                        self.tool_calls_this_turn += 1
+                        function_responses.append({
+                            "functionResponse": {
+                                "name": tc.name,
+                                "response": {"result": {"error": "La herramienta no existe"}}
+                            }
+                        })
                         continue
 
                     # Validar argumentos con Pydantic (extra="forbid" en models)
@@ -697,6 +711,7 @@ class MateAgent:
                         })
                     except Exception as e:
                         logger.exception(f"Error ejecutando {tc.name}")
+                        self.tool_calls_this_turn += 1
                         tools_executed.append(ModelToolResult(name=tc.name, success=False, result={"error": str(e)}))
                         function_responses.append({
                             "functionResponse": {
@@ -731,7 +746,7 @@ class MateAgent:
 
         # Respuesta final del LLM (último content)
         final_content = None
-        for msg in reversed(messages):
+        for msg in reversed(messages[inicio_turno:]):  # sólo este turno, no el historial
             if msg.get("role") == "assistant" and msg.get("content"):
                 final_content = msg["content"]
                 break
@@ -765,13 +780,7 @@ class MateAgent:
                         done_items.append(" ".join(parts))
                     elif t.name == "reservar_bloque":
                         title = t.result.get("title", "bloque")
-                        start = t.result.get("start_utc", "")
-                        if start:
-                            from datetime import datetime
-                            dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
-                            parts.append(f"{title} a las {dt.strftime('%H:%M')}")
-                        else:
-                            parts.append(title)
+                        done_items.append(_describir_bloque(title, t.result.get("start_utc")))
             if done_items:
                 final_content = "Listo, anoté: " + ", ".join(done_items) + "."
             else:

@@ -167,7 +167,9 @@ class ReservarBloqueArgs(ToolArguments):
     @field_validator("fin_iso")
     @classmethod
     def validate_end_after_start(cls, v: str, info) -> str:
-        if "inicio_iso" in info.data and v <= info.data["inicio_iso"]:
+        fin = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        inicio = datetime.fromisoformat(info.data["inicio_iso"].replace("Z", "+00:00")) if "inicio_iso" in info.data else None
+        if inicio and fin.replace(tzinfo=fin.tzinfo or inicio.tzinfo) <= inicio.replace(tzinfo=inicio.tzinfo or fin.tzinfo):
             raise ValueError("fin_iso debe ser posterior a inicio_iso")
         return v
 

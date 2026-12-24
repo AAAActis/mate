@@ -31,6 +31,9 @@ from mate_api.database import (
 from mate_api.config import get_settings
 
 
+# Mañana: buscar huecos en "hoy" daría vacío corriendo los tests de noche
+MANANA = (datetime.now(timezone(timedelta(hours=-3))) + timedelta(days=1)).strftime("%Y-%m-%d")
+
 # ──────────────────────────────────────────────────────────────────────
 # Fixtures
 # ──────────────────────────────────────────────────────────────────────
@@ -135,7 +138,7 @@ class TestTools:
         assert "no pertenece" in result.error.lower() or "encontrada" in result.error.lower()
 
     async def test_buscar_hueco(self, session_fixture):
-        result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60})
+        result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60, "fecha_iso": MANANA})
         assert result.success is True
         assert "slots" in result.data
         assert len(result.data["slots"]) <= 3
@@ -145,7 +148,7 @@ class TestTools:
 
     async def test_reservar_bloque(self, session_fixture):
         # Buscar hueco primero
-        slots_result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60})
+        slots_result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60, "fecha_iso": MANANA})
         assert slots_result.success and slots_result.data["slots"]
         inicio, fin = slots_result.data["slots"][0]
 
@@ -160,7 +163,7 @@ class TestTools:
         assert result.data["category"] == "estudio"
 
     async def test_reservar_bloque_solapado_falla(self, session_fixture):
-        slots_result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60})
+        slots_result = await tool_buscar_hueco(session_fixture, {"duracion_minutos": 60, "fecha_iso": MANANA})
         assert slots_result.success and slots_result.data["slots"]
         inicio, fin = slots_result.data["slots"][0]
 
@@ -384,7 +387,7 @@ class TestIcsBuilder:
         assert "BEGIN:VEVENT" in ics
         assert "Estudiar Python" in ics
         assert "VALARM" in ics  # Alarma 30 min antes
-        assert "STATUS:NEEDS-ACTION" in ics
+        assert "STATUS:CONFIRMED" in ics
 
     def test_build_ics_con_bloques(self):
         from mate_api.models import CalendarBlockRead, Category

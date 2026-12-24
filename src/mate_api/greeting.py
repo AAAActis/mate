@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 import asyncio
+from zoneinfo import ZoneInfo
 
 from .agent import get_agent, strip_tone
 from .database import get_session as get_db_session
@@ -53,7 +54,8 @@ async def build_greeting(
             h_dict = h
         agenda_lines.append(f"- Hábito {h_dict.get('name', '')}: {h_dict.get('done_this_week', 0)}/{h_dict.get('target_per_week', 3)} esta semana a las {h_dict.get('preferred_time', '19:00')}")
 
-    today = now.date()
+    tz = ZoneInfo("America/Argentina/Cordoba")
+    today = now.astimezone(tz).date()
     for b in blocks:
         if hasattr(b, 'model_dump'):
             b_dict = b.model_dump()
@@ -64,6 +66,7 @@ async def build_greeting(
         start = _parse_iso(b_dict.get("start_utc", ""))
         if start is None:
             continue
+        start = start.astimezone(tz)
         delta = (start.date() - today).days
         if not 0 <= delta <= 7:
             continue
@@ -82,8 +85,6 @@ async def build_greeting(
     agenda_text = "\n".join(agenda_lines) if agenda_lines else "(sin nada agendado)"
 
     # Formatear hora actual en Córdoba
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo("America/Argentina/Cordoba")
     now_local = now.astimezone(tz)
     dias_semana = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
     dia = dias_semana[now_local.weekday()]
@@ -130,9 +131,7 @@ Tono: {tone} (amable = cálido, firme = directo).
         pass
 
     # Fallback si falla el LLM
-    fallback = "Hola, ¿en qué te ayudo?"
-    if display_name:
-        fallback = f"¡Hola, {display_name}! {fallback}"
+    fallback = f"¡Hola, {display_name}! ¿En qué te ayudo?" if display_name else "Hola, ¿en qué te ayudo?"
 
     return {
         "text": fallback,
