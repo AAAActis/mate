@@ -24,6 +24,8 @@ from .security import PiiRedactor
 # Conexión y PRAGMAs
 # ──────────────────────────────────────────────────────────────────────
 
+CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
+
 _DB_PATH: Optional[Path] = None
 
 
@@ -145,6 +147,29 @@ CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 """
 
 
+async def _migrar_tareas_a_hora_local(conn) -> None:
+    """Las tareas con hora se guardaban en UTC, pero todo lo demás las lee como hora de Córdoba.
+
+    Se corrige una sola vez, marcándolo con user_version."""
+    cursor = await conn.execute("PRAGMA user_version")
+    if (await cursor.fetchone())[0] >= 1:
+        return
+    cursor = await conn.execute(
+        "SELECT id, due_date, due_time FROM tasks WHERE due_date IS NOT NULL AND due_time IS NOT NULL"
+    )
+    for task_id, due_date, due_time in await cursor.fetchall():
+        try:
+            utc = datetime.strptime(f"{due_date} {due_time}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        local = utc.astimezone(CORDOBA_TZ)
+        await conn.execute(
+            "UPDATE tasks SET due_date = ?, due_time = ? WHERE id = ?",
+            (local.strftime("%Y-%m-%d"), local.strftime("%H:%M"), task_id),
+        )
+    await conn.execute("PRAGMA user_version = 1")
+
+
 async def init_db() -> None:
     async with db_transaction() as conn:
         await conn.executescript(SCHEMA_SQL)
@@ -173,6 +198,8 @@ async def init_db() -> None:
             await conn.execute("ALTER TABLE sessions ADD COLUMN tone_mode TEXT NOT NULL DEFAULT 'automatico'")
         if "profile_skipped" not in columns:
             await conn.execute("ALTER TABLE sessions ADD COLUMN profile_skipped INTEGER NOT NULL DEFAULT 0")
+
+        await _migrar_tareas_a_hora_local(conn)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -318,13 +345,12 @@ async def update_session_last_seen(session_id: str) -> bool:
 
 
 async def update_session_expires_at(session_id: str) -> bool:
-    """Renueva expires_at_utc a ahora + TTL (rolling expiration).
-    Límite: como máximo una escritura por hora por sesión."""
-    now = utc_now_iso()
+    """Renueva expires_at_utc a ahora + TTL (rolling expiration)."""
+    expires = session_expires_at(get_settings().SESSION_TTL_HOURS)
     async with db_transaction() as conn:
         cur = await conn.execute(
             "UPDATE sessions SET expires_at_utc = ? WHERE session_id = ?",
-            (now, session_id),
+            (expires, session_id),
         )
         return cur.rowcount > 0
 
@@ -408,6 +434,35 @@ async def list_tasks_today(session_id: str, args: dict = None) -> list[TaskRead]
     ]
 
 
+async def list_upcoming_tasks(session_id: str, days_ahead: int = 30) -> list[TaskRead]:
+    """Tareas con fecha desde hoy (hora de Córdoba) hasta dentro de N días."""
+    hoy = datetime.now(CORDOBA_TZ).date()
+    async with get_connection() as conn:
+        rows = await conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE session_id = ? AND due_date >= ? AND due_date <= ?
+            ORDER BY due_date, due_time IS NULL, due_time
+            """,
+            (session_id, hoy.isoformat(), (hoy + timedelta(days=days_ahead)).isoformat()),
+        )
+        rows = await rows.fetchall()
+    return [
+        TaskRead(
+            id=row["id"],
+            session_id=row["session_id"],
+            title=row["title"],
+            due_time=row["due_time"],
+            due_date=row["due_date"],
+            category=Category(row["category"]) if row["category"] else None,
+            has_time=bool(row["has_time"]),
+            completed=bool(row["completed"]),
+            created_at_utc=parse_utc(row["created_at_utc"]),
+        )
+        for row in rows
+    ]
+
+
 async def complete_task(session_id: str, task_id: int) -> bool:
     async with db_transaction() as conn:
         cur = await conn.execute(
@@ -468,6 +523,14 @@ async def create_habit(
     )
 
 
+def _hechos_esta_semana(row) -> int:
+    """El contador vale para la semana (lunes a domingo) del último cumplimiento; después arranca de cero."""
+    hoy = datetime.now(CORDOBA_TZ).date()
+    lunes = (hoy - timedelta(days=hoy.weekday())).isoformat()
+    ultimo = row["last_checkin_date"]
+    return row["done_this_week"] if ultimo and ultimo >= lunes else 0
+
+
 async def list_habits(session_id: str, args: dict = None) -> list[HabitRead]:
     today_iso = (args or {}).get("today_iso") or datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
     async with get_connection() as conn:
@@ -481,7 +544,7 @@ async def list_habits(session_id: str, args: dict = None) -> list[HabitRead]:
             session_id=row["session_id"],
             name=row["name"],
             target_per_week=row["target_per_week"],
-            done_this_week=row["done_this_week"],
+            done_this_week=_hechos_esta_semana(row),
             preferred_time=row["preferred_time"],
             last_checkin_date=row["last_checkin_date"],
             created_at_utc=parse_utc(row["created_at_utc"]),
@@ -491,11 +554,11 @@ async def list_habits(session_id: str, args: dict = None) -> list[HabitRead]:
 
 
 async def complete_habit(session_id: str, habit_id: int) -> bool:
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
     async with db_transaction() as conn:
         # Verificar que no se haya completado hoy ya
         row = await conn.execute(
-            "SELECT last_checkin_date FROM habits WHERE id = ? AND session_id = ?", (habit_id, session_id)
+            "SELECT last_checkin_date, done_this_week FROM habits WHERE id = ? AND session_id = ?", (habit_id, session_id)
         )
         row = await row.fetchone()
         if not row:
@@ -505,10 +568,10 @@ async def complete_habit(session_id: str, habit_id: int) -> bool:
         cur = await conn.execute(
             """
             UPDATE habits
-            SET done_this_week = done_this_week + 1, last_checkin_date = ?
+            SET done_this_week = ?, last_checkin_date = ?
             WHERE id = ? AND session_id = ?
             """,
-            (today, habit_id, session_id),
+            (_hechos_esta_semana(row) + 1, today, habit_id, session_id),
         )
         return cur.rowcount > 0
 
@@ -526,7 +589,7 @@ async def get_habit(session_id: str, habit_id: int) -> Optional[HabitRead]:
             session_id=row["session_id"],
             name=row["name"],
             target_per_week=row["target_per_week"],
-            done_this_week=row["done_this_week"],
+            done_this_week=_hechos_esta_semana(row),
             preferred_time=row["preferred_time"],
             last_checkin_date=row["last_checkin_date"],
             created_at_utc=parse_utc(row["created_at_utc"]),
@@ -546,17 +609,18 @@ async def create_calendar_block(
     has_time: bool = True,
 ) -> CalendarBlockRead:
     async with db_transaction() as conn:
-        # Verificar solapamiento
+        # Verificar solapamiento. Un recordatorio es un aviso: no ocupa el horario.
         row = await conn.execute(
             """
             SELECT 1 FROM calendar_blocks
             WHERE session_id = ?
               AND start_utc < ? AND end_utc > ?
+              AND category != 'recordatorio'
             LIMIT 1
             """,
             (session_id, end_utc, start_utc),
         )
-        if await row.fetchone():
+        if category != Category.RECORDATORIO and await row.fetchone():
             raise ValueError("El bloque se solapa con uno existente")
         cur = await conn.execute(
             """
@@ -579,15 +643,10 @@ async def create_calendar_block(
 
 async def list_blocks_today(session_id: str, args: dict = None) -> list[CalendarBlockRead]:
     today_iso = (args or {}).get("today_iso") or datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
-    today_start = datetime.strptime(today_iso, "%Y-%m-%d").replace(
-        tzinfo=CORDOBA_TZ
-    ).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-    tomorrow_start = (
-        datetime.strptime(today_iso, "%Y-%m-%d")
-        .replace(tzinfo=CORDOBA_TZ)
-        .astimezone(timezone.utc)
-        + timedelta(days=1)
-    ).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    # De medianoche a medianoche en Córdoba, expresado en UTC
+    medianoche = datetime.strptime(today_iso, "%Y-%m-%d").replace(tzinfo=CORDOBA_TZ)
+    today_start = medianoche.astimezone(timezone.utc).isoformat()
+    tomorrow_start = (medianoche + timedelta(days=1)).astimezone(timezone.utc).isoformat()
     async with get_connection() as conn:
         rows = await conn.execute(
             """
@@ -639,14 +698,15 @@ async def list_upcoming_blocks(session_id: str, limit: int = 10) -> list[Calenda
     ]
 
 
-CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
+def _iso_local(dt: datetime) -> str:
+    return dt.astimezone(CORDOBA_TZ).isoformat()
+
 
 async def find_free_slots(
     session_id: str, duration_minutes: int = 60, date_iso: Optional[str] = None
 ) -> list[tuple[str, str]]:
-    """Devuelve hasta 3 franjas libres entre 08:00 y 22:00 en hora de Córdoba,
-    guardando todo en UTC y devuelve ISO con offset. Si es medianoche/mañana,
-    el día se entiende en hora de Córdoba."""
+    """Devuelve hasta 3 franjas libres entre 08:00 y 22:00 en hora de Córdoba (ISO con offset -03:00).
+    Si la fecha es hoy, no ofrece horarios que ya pasaron."""
     if date_iso is None:
         # Usar hoy en hora Córdoba, luego formatear a UTC
         now_cordoba = datetime.now(CORDOBA_TZ)
@@ -654,14 +714,15 @@ async def find_free_slots(
 
     # Construir los límites del día en hora Córdoba, luego a UTC
     cordoba_midnight = datetime.strptime(date_iso, "%Y-%m-%d").replace(tzinfo=CORDOBA_TZ)
-    day_start_utc = cordoba_midnight.astimezone(timezone.utc).replace(hour=8, minute=0, second=0, microsecond=0).isoformat()
-    day_end_utc = cordoba_midnight.astimezone(timezone.utc).replace(hour=22, minute=0, second=0, microsecond=0).isoformat()
+    day_start_utc = cordoba_midnight.replace(hour=8).astimezone(timezone.utc).isoformat()
+    day_end_utc = cordoba_midnight.replace(hour=22).astimezone(timezone.utc).isoformat()
 
     async with get_connection() as conn:
         rows = await conn.execute(
             """
             SELECT start_utc, end_utc FROM calendar_blocks
             WHERE session_id = ? AND start_utc < ? AND end_utc > ?
+              AND category != 'recordatorio'
             ORDER BY start_utc
             """,
             (session_id, day_end_utc, day_start_utc),
@@ -670,18 +731,21 @@ async def find_free_slots(
 
     blocks = [(parse_utc(r["start_utc"]), parse_utc(r["end_utc"])) for r in rows]
     slots: list[tuple[str, str]] = []
-    current = parse_utc(day_start_utc)
+    # Desde ahora, redondeado al próximo cuarto de hora
+    ahora = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    ahora += timedelta(minutes=15 - ahora.minute % 15)
+    current = max(parse_utc(day_start_utc), ahora)
     duration = timedelta(minutes=duration_minutes)
 
     for start, end in blocks:
         if current + duration <= start:
-            slots.append((current.isoformat(), (current + duration).isoformat()))
+            slots.append((_iso_local(current), _iso_local(current + duration)))
             if len(slots) >= 3:
                 return slots
         current = max(current, end)
 
     if current + duration <= parse_utc(day_end_utc):
-        slots.append((current.isoformat(), (current + duration).isoformat()))
+        slots.append((_iso_local(current), _iso_local(current + duration)))
 
     return slots[:3]
 
@@ -805,8 +869,8 @@ async def list_memories(session_id: str) -> list[MemoryRead]:
 
 async def get_upcoming_memory_events(session_id: str, days_ahead: int = 7) -> list[MemoryRead]:
     """Memorias con event_date dentro de los próximos N días."""
-    cutoff = (datetime.now(timezone.utc) + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cutoff = (datetime.now(CORDOBA_TZ) + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
+    today = datetime.now(CORDOBA_TZ).strftime("%Y-%m-%d")
     async with get_connection() as conn:
         rows = await conn.execute(
             """
@@ -897,7 +961,7 @@ async def create_message(
     async with db_transaction() as conn:
         # Resetear counter si es nuevo día (comparar con la última fecha de mensaje)
         last_msg_date = await conn.execute(
-            "SELECT created_at_utc FROM messages WHERE session_id = ? ORDER BY created_at_utc DESC LIMIT 1", (session_id,)
+            "SELECT created_at_utc FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,)
         )
         last_msg_row = await last_msg_date.fetchone()
         if last_msg_row:
@@ -920,35 +984,16 @@ async def create_message(
                 DELETE FROM messages
                 WHERE id = (
                     SELECT id FROM messages WHERE session_id = ?
-                    ORDER BY created_at_utc LIMIT 1
+                    ORDER BY id LIMIT 1
                 )
                 """,
                 (session_id,),
             )
-        # Verificar cuota de 30 mensajes por día
-        msg_count_today = await conn.execute(
-            "SELECT messages_count_today FROM sessions WHERE session_id = ?", (session_id,)
-        )
-        count_row = await msg_count_today.fetchone()
-        today_count = count_row[0] if count_row else 0
-        if today_count >= 30:
-            # Borrar el mensaje más viejo de hoy para hacer lugar
+        # El contador diario ("Mensajes hoy: n/30") cuenta lo que escribe la persona, no las respuestas
+        if role == "user":
             await conn.execute(
-                """
-                DELETE FROM messages
-                WHERE id = (
-                    SELECT id FROM messages WHERE session_id = ?
-                    ORDER BY created_at_utc LIMIT 1
-                )
-                """,
+                "UPDATE sessions SET messages_count_today = MIN(messages_count_today + 1, 30) WHERE session_id = ?",
                 (session_id,),
-            )
-            # Mantener el contador en 30 (ya borramos uno)
-        else:
-            # Incrementar contador diario
-            await conn.execute(
-                "UPDATE sessions SET messages_count_today = ? WHERE session_id = ?",
-                (today_count + 1, session_id),
             )
         cur = await conn.execute(
             """
@@ -985,7 +1030,7 @@ async def get_messages(
                 """
                 SELECT * FROM messages
                 WHERE session_id = ? AND id < ?
-                ORDER BY created_at_utc DESC
+                ORDER BY id DESC
                 LIMIT ?
                 """,
                 (session_id, before_id, limit),
@@ -995,7 +1040,7 @@ async def get_messages(
                 """
                 SELECT * FROM messages
                 WHERE session_id = ?
-                ORDER BY created_at_utc DESC
+                ORDER BY id DESC
                 LIMIT ?
                 """,
                 (session_id, limit),

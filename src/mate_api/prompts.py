@@ -89,11 +89,13 @@ def _format_agenda_block(
             f"esta semana a las {h.get('preferred_time', '19:00')}"
         )
 
-    today = now.date()
+    tz = ZoneInfo("America/Argentina/Cordoba")
+    today = now.astimezone(tz).date()
     for b in blocks:
         start = _parse_iso(b.get("start_utc", ""))
         if start is None:
             continue
+        start = start.astimezone(tz)
         delta = (start.date() - today).days
         if not 0 <= delta <= 7:
             continue

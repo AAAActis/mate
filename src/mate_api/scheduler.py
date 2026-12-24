@@ -6,6 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Set
 
 from .config import get_settings
@@ -23,6 +24,7 @@ from .agent import get_agent
 from .models import Tone
 
 logger = logging.getLogger(__name__)
+CORDOBA_TZ = ZoneInfo("America/Argentina/Cordoba")
 
 
 @dataclass
@@ -49,6 +51,8 @@ class ProactiveScheduler:
         self._running = False
         # Sesiones con conexiones SSE activas
         self._active_connections: Dict[str, Set[asyncio.Queue]] = {}
+        # Avisos ya mandados (sesión, tipo, id) con su fecha: el loop corre cada 60 s y no debe repetirlos
+        self._avisados: Dict[tuple, str] = {}
 
     async def start(self):
         """Inicia el loop de proactividad."""
@@ -112,11 +116,20 @@ class ProactiveScheduler:
             for msg in messages:
                 await self._broadcast_to_session(msg.session_id, msg)
 
+    def _primera_vez(self, session_id: str, tipo: str, item_id: int, hoy: str) -> bool:
+        """True sólo la primera vez en el día que se avisa de ese ítem."""
+        self._avisados = {k: f for k, f in self._avisados.items() if f == hoy}
+        clave = (session_id, tipo, item_id)
+        if clave in self._avisados:
+            return False
+        self._avisados[clave] = hoy
+        return True
+
     async def _evaluate_session(self, session_id: str, conn) -> List[ProactiveMessage]:
         """Evalúa una sesión y devuelve mensajes proactivos generados por LLM."""
         messages = []
         now = datetime.now(timezone.utc)
-        now_local = now.astimezone()  # Hora local del servidor
+        now_local = now.astimezone(CORDOBA_TZ)
 
         # Obtener datos de la sesión
         from .database import list_memories
@@ -147,18 +160,20 @@ class ProactiveScheduler:
         fecha_hora = ctx["fecha_hora"]
         dias = ctx["dias"]
 
+        today_str = now_local.strftime("%Y-%m-%d")
+
         # 1. Detectar: Evento que empieza en <= 30 min
         for block in blocks:
             try:
-                block_start = datetime.fromisoformat(block.start_utc.replace("Z", "+00:00"))
+                block_start = block.start_utc.astimezone(CORDOBA_TZ)
                 minutes_until = int((block_start - now).total_seconds() / 60)
-                if 0 <= minutes_until <= 30:
+                if 0 <= minutes_until <= 30 and self._primera_vez(session_id, "evento_proximo", block.id, today_str):
                     # Pedir al LLM el mensaje
                     llm_message = await self._ask_llm_proactive(
                         system_prompt, memoria, agenda, fecha_hora, dias,
                         f"Evento que empieza en {minutes_until} minutos: {block.title} a las {block_start.strftime('%H:%M')}",
                         tone
-                    )
+                    ) or f"En {minutes_until} minutos tenés: {block.title}."
                     if llm_message:
                         messages.append(ProactiveMessage(
                             session_id=session_id,
@@ -167,21 +182,21 @@ class ProactiveScheduler:
                             avatar_state="hablando",
                         ))
             except Exception:
-                pass
+                logger.exception("Error evaluando un aviso")
 
         # 2. Detectar: Evento/recordatorio para mañana
-        tomorrow = now + timedelta(days=1)
+        tomorrow = now_local + timedelta(days=1)
         tomorrow_start = tomorrow.replace(hour=0, minute=0, second=0, microsecond=0)
         tomorrow_end = tomorrow_start + timedelta(days=1)
         for block in blocks:
             try:
-                block_start = datetime.fromisoformat(block.start_utc.replace("Z", "+00:00"))
-                if block_start >= tomorrow_start and block_start < tomorrow_end:
+                block_start = block.start_utc.astimezone(CORDOBA_TZ)
+                if tomorrow_start <= block_start < tomorrow_end and self._primera_vez(session_id, "manana", block.id, today_str):
                     llm_message = await self._ask_llm_proactive(
                         system_prompt, memoria, agenda, fecha_hora, dias,
                         f"Evento para mañana: {block.title} a las {block_start.strftime('%H:%M')}",
                         tone
-                    )
+                    ) or f"Mañana a las {block_start.strftime('%H:%M')} tenés: {block.title}."
                     if llm_message:
                         messages.append(ProactiveMessage(
                             session_id=session_id,
@@ -190,10 +205,9 @@ class ProactiveScheduler:
                             avatar_state="contento",
                         ))
             except Exception:
-                pass
+                logger.exception("Error evaluando un aviso")
 
         # 3. Detectar: Hábito que toca hoy y ya pasó su hora sin cumplimiento
-        today_str = now_local.strftime("%Y-%m-%d")
         for habit in habits:
             if habit.done_this_week >= habit.target_per_week:
                 continue
@@ -203,12 +217,12 @@ class ProactiveScheduler:
 
                 # Si pasó la hora habitual y es el mismo día, y no se notificó hoy
                 if now_local >= habit_time and now_local.date() == habit_time.date():
-                    if habit.last_checkin_date != now_local.date().isoformat():
+                    if habit.last_checkin_date != today_str and self._primera_vez(session_id, "habito", habit.id, today_str):
                         llm_message = await self._ask_llm_proactive(
                             system_prompt, memoria, agenda, fecha_hora, dias,
                             f"Hábito pendiente: {habit.name} (hora habitual {habit.preferred_time}, ya pasó)",
                             tone
-                        )
+                        ) or f"Hoy todavía te queda: {habit.name}."
                         if llm_message:
                             messages.append(ProactiveMessage(
                                 session_id=session_id,
@@ -217,7 +231,7 @@ class ProactiveScheduler:
                                 avatar_state="serio" if tone == "firme" else "hablando",
                             ))
             except Exception:
-                pass
+                logger.exception("Error evaluando un aviso")
 
         # 4. Detectar: Tarea con due_date de hoy que ya pasó su due_time sin completar
         from .database import list_tasks_today
@@ -228,12 +242,12 @@ class ProactiveScheduler:
             try:
                 h, m = map(int, task.due_time.split(":"))
                 task_time = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
-                if now_local >= task_time and now_local.date() == task_time.date():
+                if now_local >= task_time and self._primera_vez(session_id, "tarea", task.id, today_str):
                     llm_message = await self._ask_llm_proactive(
                         system_prompt, memoria, agenda, fecha_hora, dias,
                         f"Tarea pendiente: {task.title} (para hoy a las {task.due_time}, ya pasó la hora)",
                         tone
-                    )
+                    ) or f"Te quedó pendiente: {task.title}, era a las {task.due_time}."
                     if llm_message:
                         messages.append(ProactiveMessage(
                             session_id=session_id,
@@ -242,7 +256,7 @@ class ProactiveScheduler:
                             avatar_state="serio" if tone == "firme" else "hablando",
                         ))
             except Exception:
-                pass
+                logger.exception("Error evaluando un aviso")
 
         return messages
 

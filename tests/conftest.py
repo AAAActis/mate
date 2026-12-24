@@ -10,6 +10,7 @@ os.environ["DATABASE_PATH"] = ""
 os.environ["REDIS_URL"] = ""
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["DEMO_ENABLED"] = "false"
+os.environ["SESSION_COOKIE_SECURE"] = "false"  # los tests van por http://test
 
 
 @pytest_asyncio.fixture(scope="function")

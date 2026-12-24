@@ -77,10 +77,11 @@ function todayKeyCordoba() {
   return fmt.format(new Date());
 }
 
-// Returns "YYYY-MM-DD" for a Date constructed as local (y, m-1, d)
+// "YYYY-MM-DD" de una fecha armada con (año, mes, día). No se convierte de zona:
+// si no, fuera de Argentina el calendario se corre un día.
 function formatDateKey(date) {
-  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: CORDOBA_TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
-  return fmt.format(date);
+  const dos = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${dos(date.getMonth() + 1)}-${dos(date.getDate())}`;
 }
 
 // Parse "YYYY-MM-DD" as local Córdoba date (no timezone conversion)
@@ -91,13 +92,13 @@ function parseDateLocal(dateStr) {
 
 // Month name in Spanish (Argentina)
 function monthNameES(date) {
-  const fmt = new Intl.DateTimeFormat('es-AR', { timeZone: CORDOBA_TZ, month: 'long', year: 'numeric' });
+  const fmt = new Intl.DateTimeFormat('es-AR', { month: 'long', year: 'numeric' });
   return fmt.format(date);
 }
 
 // Day name in Spanish (Argentina)
 function dayNameES(date) {
-  const fmt = new Intl.DateTimeFormat('es-AR', { timeZone: CORDOBA_TZ, weekday: 'long' });
+  const fmt = new Intl.DateTimeFormat('es-AR', { weekday: 'long' });
   return fmt.format(date);
 }
 
@@ -258,7 +259,7 @@ function renderDayList() {
 
       const timeSpan = document.createElement('span');
       timeSpan.className = 'item-dia-hora';
-      timeSpan.textContent = ev.time;
+      timeSpan.textContent = ev.time || 'Sin hora';
       left.appendChild(timeSpan);
 
       li.appendChild(left);
@@ -390,6 +391,8 @@ document.addEventListener('DOMContentLoaded', () => {
       await saltarNombre();
     });
   }
+  // Cerrar con Escape vale como "saltar"
+  dialog?.addEventListener('cancel', () => { saltarNombre().catch(console.error); });
   if (input) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
